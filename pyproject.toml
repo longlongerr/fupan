@@ -1,0 +1,28 @@
+[project]
+name = "fupan"
+version = "0.1.0"
+description = "交易复盘：把成交记录变成可读的复盘报告，并回到当时的行情里重演一遍"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "pandas>=2.0",
+    "numpy>=1.24",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.4"]
+
+[project.scripts]
+fupan = "fupan.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["fupan*"]
+
+[tool.ruff]
+line-length = 100
