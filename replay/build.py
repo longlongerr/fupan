@@ -20,19 +20,20 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 TPL = ROOT / "replay" / "replay_template.html"
+CSS = ROOT / "replay" / "style.css"
+APP = ROOT / "replay" / "app.js"
 OUT = ROOT / "replay.html"
 TRADES = ROOT / "examples" / "demo_trades.csv"
 SYMBOLS = ["BTCUSDT", "ETHUSDT"]
 BJ = timezone(timedelta(hours=8))
 
 
-def pack(symbol: str) -> dict:
+def load_rows(symbol: str) -> tuple[int, list[tuple[float, float, float, float, float]]]:
+    """读出 1 分钟 K 线，校验连续性，返回 (起始毫秒, [(o,h,l,c,v), ...])"""
     files = sorted((ROOT / "data" / "raw" / "binance" / "1m").glob(f"{symbol}_1m_*.csv"))
     if not files:
         raise SystemExit(f"找不到 {symbol} 的数据，先放到 data/raw/binance/1m/")
-    parts = []
-    start = None
-    n = 0
+    start, rows = None, []
     for f in files:
         df = pd.read_csv(f)
         if start is None:
@@ -40,16 +41,34 @@ def pack(symbol: str) -> dict:
         # 校验 1 分钟连续，避免时间轴错位
         step = df.open_time_ms.diff().dropna()
         assert (step == 60000).all(), f"{f.name} 存在缺口，回放会错位"
-        parts.append(
-            ";".join(
-                f"{o:.1f},{h:.1f},{l:.1f},{c:.1f},{v:.3f}"
-                for o, h, l, c, v in zip(df.open, df.high, df.low, df.close, df.volume)
-            )
-        )
-        n += len(df)
-    raw = ";".join(parts)
-    blob = base64.b64encode(gzip.compress(raw.encode("utf-8"), 9)).decode("ascii")
-    return {"start": start, "n": n, "b64": blob}
+        rows.extend(zip(df.open, df.high, df.low, df.close, df.volume))
+    return start, rows
+
+
+def rows_to_text(rows) -> str:
+    return ";".join(f"{o:.1f},{h:.1f},{l:.1f},{c:.1f},{v:.3f}" for o, h, l, c, v in rows)
+
+
+def pack(symbol: str) -> dict:
+    start, rows = load_rows(symbol)
+    raw = rows_to_text(rows)
+    blob = base64.b64encode(gzip.compress(raw.encode("utf-8"), 9, mtime=0)).decode("ascii")
+    return {"start": start, "n": len(rows), "b64": blob}
+
+
+def pack_split(symbol: str, tile: int, data_dir: Path) -> dict:
+    """分片：每 tile 根写一个 .gz，页面按需 fetch 解压"""
+    start, rows = load_rows(symbol)
+    d = data_dir / "klines" / symbol
+    d.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for ti, i0 in enumerate(range(0, len(rows), tile)):
+        chunk = rows[i0:i0 + tile]
+        name = f"part-{ti:03d}.gz"
+        blob = gzip.compress(rows_to_text(chunk).encode("utf-8"), 9, mtime=0)
+        (d / name).write_bytes(blob)
+        parts.append([len(chunk), name])
+    return {"start": start, "n": len(rows), "tile": tile, "parts": parts}
 
 
 def pack_trades(kline: dict[str, dict], trades_path: Path, summary_path: Path | None) -> dict[str, list]:
@@ -94,14 +113,28 @@ def main() -> None:
     ap.add_argument("--trades", default=str(TRADES), help="买卖点 CSV 路径")
     ap.add_argument("--summary", default=None, help="交易概要 CSV（可选，用于备注标注 T编号）")
     ap.add_argument("--out", default=str(OUT), help="输出 html 路径")
+    ap.add_argument("--split", action="store_true", help="数据外置为 data/klines/ 分片，按需加载")
+    ap.add_argument("--tile", type=int, default=14400, help="每片 K 线根数（默认 14400 = 10 天）")
     a = ap.parse_args()
 
-    payload = {s: pack(s) for s in SYMBOLS}
+    out = Path(a.out)
+    if a.split:
+        payload = {s: pack_split(s, a.tile, out.parent / "data") for s in SYMBOLS}
+    else:
+        payload = {s: pack(s) for s in SYMBOLS}
     trades = pack_trades(
-        payload, Path(a.trades), Path(a.summary) if a.summary else None
+        {s: {"n": payload[s]["n"], "start": payload[s]["start"]} for s in payload},
+        Path(a.trades), Path(a.summary) if a.summary else None,
     )
 
     html = TPL.read_text(encoding="utf-8")
+    html, cnt = re.subn(r"/\*__STYLE__\*/", CSS.read_text(encoding="utf-8"), html, count=1)
+    assert cnt == 1, "模板里的样式占位符不见了"
+    html, cnt = re.subn(r"/\*__APP__\*/", APP.read_text(encoding="utf-8"), html, count=1)
+    assert cnt == 1, "模板里的逻辑占位符不见了"
+    html, cnt = re.subn(r"/\*__SPLIT__\*/\s*false", "true" if a.split else "false", html, count=1)
+    assert cnt == 1, "模板里的数据模式占位符不见了"
+
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     html, cnt = re.subn(r"/\*__DATA__\*/\s*null", blob, html, count=1)
     assert cnt == 1, "模板里的数据占位符不见了"
@@ -110,10 +143,13 @@ def main() -> None:
     html, cnt = re.subn(r"/\*__TRADES__\*/\s*null", tblob, html, count=1)
     assert cnt == 1, "模板里的买卖点占位符不见了"
 
-    out = Path(a.out)
     out.write_text(html, encoding="utf-8")
-    for s, d in payload.items():
-        print(f"{s}: {d['n']} 根, 压缩后 {len(d['b64']) / 1e6:.2f} MB")
+    for k, d in payload.items():
+        if a.split:
+            total = sum(len(p[1]) and 0 for p in d["parts"])
+            print(f"{k}: {d['n']} 根, {len(d['parts'])} 片, 每片约 {d['tile']} 根")
+        else:
+            print(f"{k}: {d['n']} 根, 压缩后 {len(d['b64']) / 1e6:.2f} MB")
     print(f"输出 {out}  {out.stat().st_size / 1e6:.2f} MB")
 
 
